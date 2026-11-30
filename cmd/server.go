@@ -21,7 +21,12 @@ import (
 	"github.com/chronomq/chronomq/pkg/chronomq"
 	"github.com/chronomq/chronomq/pkg/persistence"
 	"github.com/chronomq/chronomq/pkg/protocol"
+	"github.com/chronomq/chronomq/pkg/sqlfront"
 )
+
+// sqlPasswordEnv names the env var holding the SQL frontend password.
+// It is not a flag so the password does not show up in process listings.
+const sqlPasswordEnv = "CHRONOMQ_SQL_PASSWORD"
 
 var (
 	// defaultAddrs holds the various endpoints we need to configure
@@ -83,6 +88,7 @@ type config struct {
 	storeCfg  persistence.StoreConfig // Persistence Storage config
 	restore   bool                    // If true, hub will attempt restore on startup
 	spokeSpan time.Duration           // Spoke duration
+	sql       sqlfront.Config         // Read-only SQL frontend; disabled when Addr is empty
 }
 
 func init() {
@@ -92,6 +98,12 @@ func init() {
 	serverCmd.Flags().StringVar(&appCfg.rawStoreCfg.url, "store-url", dataDir, `Filesystem dir (default: PWD) or S3-style url.
 Examples: filesystemdir/subdir or {file|s3|gs|azblob}://bucket`)
 	serverCmd.Flags().StringVar(&appCfg.rawStoreCfg.prefix, "store-prefix", "", `Store path prefix`)
+
+	serverCmd.Flags().StringVar(&appCfg.sql.Addr, "sql-addr", "", "Serve a read-only MySQL interface on (host:port). Disabled when empty. Password is read from "+sqlPasswordEnv)
+	serverCmd.Flags().StringVar(&appCfg.sql.User, "sql-user", sqlfront.DefaultUser, "Username for the SQL interface")
+	serverCmd.Flags().BoolVar(&appCfg.sql.AllowAnonymous, "sql-allow-anonymous", false, "Accept any SQL user without a password (local testing only)")
+	serverCmd.Flags().Uint64Var(&appCfg.sql.MaxConnections, "sql-max-conns", 10, "Max concurrent SQL connections (0 = unlimited)")
+	serverCmd.Flags().DurationVar(&appCfg.sql.QueryTimeout, "sql-query-timeout", 30*time.Second, "Max time a SQL query may spend scanning jobs (0 = unlimited)")
 
 	rootCmd.AddCommand(serverCmd)
 }
@@ -126,6 +138,15 @@ func startApp(cfg *config) {
 	}
 
 	h := chronomq.NewHub(opts)
+
+	var sqlSrv *sqlfront.Server
+	if cfg.sql.Addr != "" {
+		cfg.sql.Password = os.Getenv(sqlPasswordEnv)
+		sqlSrv, err = sqlfront.Start(h, cfg.sql)
+		if err != nil {
+			log.Fatal().Err(err).Msg("Cannot start SQL frontend")
+		}
+	}
 	var rpcSRV io.Closer
 	wg := sync.WaitGroup{}
 	go func() {
@@ -145,6 +166,10 @@ func startApp(cfg *config) {
 	go func() {
 		defer wg.Done()
 		<-sigc
+		if sqlSrv != nil {
+			log.Info().Msg("Stopping SQL frontend")
+			sqlSrv.Close()
+		}
 		log.Info().Msg("Stopping rpc protocol server")
 		rpcSRV.Close()
 		log.Info().Msg("Stopping rpc protocol server - Done")

@@ -102,6 +102,34 @@ The snapshots can be copied to different machines and supplied to new server ins
    `-S, --spokeSpan duration Spoke span (golang duration string format) (default 10s)`
    It configures the spread of job `trigger` times.
 
+### Read-only SQL interface
+
+The server can expose pending jobs over the MySQL protocol for inspection. It is off by default.
+
+```bash
+CHRONOMQ_SQL_PASSWORD=secret chronomq server --sql-addr 127.0.0.1:3306
+mysql -h 127.0.0.1 -u chronomq -psecret chronomq
+```
+
+```sql
+SELECT id, trigger_at, CAST(body AS CHAR) FROM jobs WHERE trigger_at < UTC_TIMESTAMP(6) ORDER BY trigger_at LIMIT 10;
+SELECT kind, COUNT(*), SUM(job_count) FROM spokes GROUP BY kind;
+SELECT * FROM hub_stats;
+```
+
+| Table | Rows |
+|---|---|
+| `jobs` | One per pending job: `id`, `trigger_at` (UTC), `body`, `body_size`, `priority`, `ttr_ms`, `spoke_id`, `spoke_kind` |
+| `spokes` | One per spoke: `spoke_id`, `kind` (`past`, `current`, `scheduled`), `start_at`, `end_at`, `job_count` |
+| `hub_stats` | The hub's job and spoke counters |
+
+- Writes, DDL, file access (`INTO OUTFILE`, `LOAD_FILE`, `LOAD DATA`) and `SET GLOBAL` are refused.
+- Reads are best effort, not a snapshot: jobs added or dequeued during a query may be missed.
+- Lookups by `id` and ranges on `trigger_at` are indexed. Other filters scan every job, so prefer them on large queues.
+- `body` is binary: use `CAST(body AS CHAR)` before JSON functions.
+
+Flags: `--sql-addr`, `--sql-user` (default `chronomq`), `--sql-max-conns` (default 10), `--sql-query-timeout` (default 30s), `--sql-allow-anonymous` (local testing only). The password comes from `CHRONOMQ_SQL_PASSWORD`.
+
 ### Operation Mode: Loadtest
 
 Runs a loadtest that generated jobs with random payloads with their `trigger` times between the `delayMin` and the `delayMax` values (relative to when they're generated).
