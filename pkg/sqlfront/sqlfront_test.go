@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -59,18 +61,20 @@ func queryInt(db *sql.DB, q string, args ...interface{}) int64 {
 
 var _ = Describe("SQL frontend", func() {
 	var (
-		hub  *chronomq.Hub
-		srv  *sqlfront.Server
-		db   *sql.DB
-		base time.Time
+		hub   *chronomq.Hub
+		srv   *sqlfront.Server
+		db    *sql.DB
+		base  time.Time // now, truncated: the past spoke holds jobs before it
+		sched time.Time // scheduled jobs start here, far enough out that none become due mid-test
 	)
 
 	BeforeEach(func() {
 		hub = chronomq.NewHub(&chronomq.HubOpts{SpokeSpan: 10 * time.Second})
 		base = time.Now().Truncate(time.Second)
-		// 5 jobs in the past spoke, 45 spread 3s apart from base+3s across ~14 future spokes
+		sched = base.Add(time.Hour)
+		// 5 jobs in the past spoke, 45 spread 3s apart from sched+3s across ~14 future spokes
 		for i := 0; i < 50; i++ {
-			at := base.Add(time.Duration(i-4) * 3 * time.Second)
+			at := sched.Add(time.Duration(i-4) * 3 * time.Second)
 			if i < 5 {
 				at = base.Add(-time.Duration(i+1) * time.Minute)
 			}
@@ -116,7 +120,7 @@ var _ = Describe("SQL frontend", func() {
 			Expect(db.QueryRow("SELECT id, trigger_at, body, body_size, spoke_kind, spoke_id FROM jobs ORDER BY trigger_at DESC LIMIT 1").
 				Scan(&id, &at, &body, &size, &kind, &spokeID)).To(Succeed())
 			Expect(id).To(Equal("job-49"))
-			Expect(at).To(BeTemporally("~", base.Add(45*3*time.Second), time.Millisecond))
+			Expect(at).To(BeTemporally("~", sched.Add(45*3*time.Second), time.Millisecond))
 			Expect(string(body)).To(Equal(`{"n":49}`))
 			Expect(size).To(Equal(int64(len(body))))
 			Expect(kind).To(Equal("scheduled"))
@@ -173,15 +177,15 @@ var _ = Describe("SQL frontend", func() {
 		})
 
 		It("prunes spokes on trigger_at ranges and still returns exact results", func() {
-			from := base.UTC().Add(30 * time.Second)
-			to := base.UTC().Add(60 * time.Second)
+			from := sched.UTC().Add(30 * time.Second)
+			to := sched.UTC().Add(60 * time.Second)
 			Expect(explain("SELECT COUNT(*) FROM jobs WHERE trigger_at >= '" + from.Format("2006-01-02 15:04:05") + "'")).
 				To(ContainSubstring("IndexedTableAccess(jobs)"))
 
-			// jobs 5..49 trigger at base + (i-4)*3s, so [30s, 60s) holds i = 14..23
+			// jobs 5..49 trigger at sched + (i-4)*3s, so [30s, 60s) holds i = 14..23
 			Expect(queryInt(db, "SELECT COUNT(*) FROM jobs WHERE trigger_at >= ? AND trigger_at < ?", from, to)).To(Equal(int64(10)))
 			Expect(queryInt(db, "SELECT COUNT(*) FROM jobs WHERE trigger_at < ?", base.UTC())).To(Equal(int64(5)))
-			Expect(queryInt(db, "SELECT COUNT(*) FROM jobs WHERE trigger_at > ?", base.UTC().Add(time.Hour))).To(BeZero())
+			Expect(queryInt(db, "SELECT COUNT(*) FROM jobs WHERE trigger_at > ?", sched.UTC().Add(time.Hour))).To(BeZero())
 			Expect(queryInt(db, "SELECT COUNT(*) FROM jobs WHERE trigger_at < ? OR trigger_at >= ?", base.UTC(), to)).To(Equal(int64(5 + 26)))
 		})
 
@@ -199,6 +203,120 @@ var _ = Describe("SQL frontend", func() {
 			Entry("id range asc", "SELECT id FROM jobs WHERE id > 'job-45' AND ? IS NOT NULL ORDER BY id", "job-46", "job-47", "job-48", "job-49"),
 			Entry("id range desc", "SELECT id FROM jobs WHERE id > 'job-45' AND ? IS NOT NULL ORDER BY id DESC", "job-49", "job-48", "job-47", "job-46"),
 		)
+	})
+
+	Describe("trigger_at ordering", func() {
+		It("merges past-spoke jobs with an expired scheduled spoke", func() {
+			h := chronomq.NewHub(&chronomq.HubOpts{SpokeSpan: 50 * time.Millisecond})
+			start := time.Now()
+			// x lands in a scheduled spoke, then becomes due before anyone dequeues it
+			Expect(h.AddJobLocked(chronomq.NewJob("x", start.Add(60*time.Millisecond), nil))).To(Succeed())
+			time.Sleep(150 * time.Millisecond)
+			// y is added already due, so it goes to the past spoke, yet triggers after x
+			Expect(h.AddJobLocked(chronomq.NewJob("y", time.Now().Add(-10*time.Millisecond), nil))).To(Succeed())
+			Expect(h.AddJobLocked(chronomq.NewJob("w", start.Add(-time.Minute), nil))).To(Succeed())
+			Expect(h.AddJobLocked(chronomq.NewJob("z", start.Add(time.Hour), nil))).To(Succeed())
+
+			s, err := sqlfront.Start(h, sqlfront.Config{Addr: "127.0.0.1:0", Password: password})
+			Expect(err).NotTo(HaveOccurred())
+			defer s.Close()
+			c, err := sql.Open("mysql", dsn(s.Addr(), sqlfront.DefaultUser, password))
+			Expect(err).NotTo(HaveOccurred())
+			defer c.Close()
+
+			q := "SELECT id, spoke_kind FROM jobs WHERE trigger_at >= ? ORDER BY trigger_at"
+			Expect(queryStrings(c, q, start.UTC().Add(-time.Hour))).To(Equal([][]string{
+				{"w", "past"}, {"x", "scheduled"}, {"y", "past"}, {"z", "scheduled"},
+			}))
+			Expect(queryStrings(c, q+" DESC", start.UTC().Add(-time.Hour))).To(Equal([][]string{
+				{"z", "scheduled"}, {"y", "past"}, {"x", "scheduled"}, {"w", "past"},
+			}))
+		})
+
+		It("matches a reference sort over random schedules", func() {
+			h := chronomq.NewHub(&chronomq.HubOpts{SpokeSpan: time.Second})
+			now := time.Now()
+			r := rand.New(rand.NewSource(1))
+			type job struct {
+				id string
+				at time.Time
+			}
+			var all []job
+			for i := 0; i < 2000; i++ {
+				at := now.Add(time.Duration(r.Int63n(int64(10*time.Minute))) + time.Minute)
+				if i%5 == 0 {
+					at = now.Add(-time.Duration(r.Int63n(int64(10 * time.Minute))))
+				}
+				if i%50 == 0 && i > 0 {
+					at = all[i-1].at // ties are broken by id
+				}
+				j := job{fmt.Sprintf("r-%04d", i), at}
+				all = append(all, j)
+				Expect(h.AddJobLocked(chronomq.NewJob(j.id, j.at, nil))).To(Succeed())
+			}
+			sort.Slice(all, func(i, k int) bool {
+				if !all[i].at.Equal(all[k].at) {
+					return all[i].at.Before(all[k].at)
+				}
+				return all[i].id < all[k].id
+			})
+			var want []string
+			for _, j := range all {
+				want = append(want, j.id)
+			}
+
+			s, err := sqlfront.Start(h, sqlfront.Config{Addr: "127.0.0.1:0", Password: password})
+			Expect(err).NotTo(HaveOccurred())
+			defer s.Close()
+			c, err := sql.Open("mysql", dsn(s.Addr(), sqlfront.DefaultUser, password))
+			Expect(err).NotTo(HaveOccurred())
+			defer c.Close()
+
+			from := now.Add(-time.Hour).UTC()
+			got := func(q string, args ...interface{}) []string {
+				var out []string
+				for _, r := range queryStrings(c, q, args...) {
+					out = append(out, r[0])
+				}
+				return out
+			}
+			Expect(got("SELECT id FROM jobs WHERE trigger_at >= ? ORDER BY trigger_at, id", from)).To(Equal(want))
+			Expect(got("SELECT id FROM jobs WHERE trigger_at >= ? ORDER BY trigger_at LIMIT 7", from)).To(Equal(want[:7]))
+
+			rev := make([]string, len(want))
+			for i := range want {
+				rev[i] = want[len(want)-1-i]
+			}
+			Expect(got("SELECT id FROM jobs WHERE trigger_at >= ? ORDER BY trigger_at DESC, id DESC", from)).To(Equal(rev))
+
+			// a window in the middle
+			lo, hi := all[500].at.UTC(), all[1500].at.UTC()
+			var mid []string
+			for _, j := range all {
+				if !j.at.Before(all[500].at) && j.at.Before(all[1500].at) {
+					mid = append(mid, j.id)
+				}
+			}
+			Expect(got("SELECT id FROM jobs WHERE trigger_at >= ? AND trigger_at < ? ORDER BY trigger_at, id", lo, hi)).To(Equal(mid))
+		})
+
+		It("labels the spoke being dequeued as current", func() {
+			h := chronomq.NewHub(&chronomq.HubOpts{SpokeSpan: time.Hour})
+			Expect(h.AddJobLocked(chronomq.NewJob("a", time.Now().Add(time.Minute), nil))).To(Succeed())
+			Expect(h.AddJobLocked(chronomq.NewJob("b", time.Now().Add(3*time.Hour), nil))).To(Succeed())
+			h.NextLocked() // nothing is due, but the hub picks its current spoke
+
+			s, err := sqlfront.Start(h, sqlfront.Config{Addr: "127.0.0.1:0", Password: password})
+			Expect(err).NotTo(HaveOccurred())
+			defer s.Close()
+			c, err := sql.Open("mysql", dsn(s.Addr(), sqlfront.DefaultUser, password))
+			Expect(err).NotTo(HaveOccurred())
+			defer c.Close()
+
+			Expect(queryStrings(c, "SELECT id, spoke_kind FROM jobs ORDER BY id")).To(Equal([][]string{
+				{"a", "current"}, {"b", "scheduled"},
+			}))
+		})
 	})
 
 	Describe("read-only guard", func() {
@@ -259,6 +377,11 @@ var _ = Describe("SQL frontend", func() {
 			_, err = conn.ExecContext(ctx(), "SET @x = 1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(queryInt(db, "SELECT @@global.max_connections")).To(BeNumerically(">=", 0))
+			_, err = conn.ExecContext(ctx(), "SELECT id INTO @first FROM jobs WHERE id = 'job-07'")
+			Expect(err).NotTo(HaveOccurred())
+			var first string
+			Expect(conn.QueryRowContext(ctx(), "SELECT @first").Scan(&first)).To(Succeed())
+			Expect(first).To(Equal("job-07"))
 		})
 	})
 

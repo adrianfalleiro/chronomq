@@ -2,8 +2,6 @@ package sqlfront
 
 import (
 	"fmt"
-	"io"
-	"sort"
 	"strings"
 	"time"
 
@@ -207,33 +205,23 @@ func (t *jobsTable) Partitions(*sql.Context) (sql.PartitionIter, error) {
 }
 
 func (t *jobsTable) PartitionRows(ctx *sql.Context, p sql.Partition) (sql.RowIter, error) {
-	it := &jobIter{cols: t.cols, deadline: deadline(ctx, t.timeout)}
+	var src rowSource
 	switch p := p.(type) {
 	case spokePartition:
-		it.spoke = p.v
-		it.jobs = p.v.Jobs()
+		src = &spokeSource{jobs: p.v.Jobs(), spoke: &p.v}
 	case sortedPartition:
-		it.perJobSpoke = true
-		if p.ids != nil {
-			for _, id := range p.ids {
-				if j, s, ok := t.hub.FindJob(id); ok {
-					it.jobs = append(it.jobs, j)
-					it.spokes = append(it.spokes, s)
-				}
-			}
-		} else {
-			for _, v := range p.views {
-				for _, j := range v.Jobs() {
-					it.jobs = append(it.jobs, j)
-					it.spokes = append(it.spokes, v)
-				}
-			}
+		switch {
+		case p.ids != nil:
+			src = t.idSource(p.ids, p.reverse)
+		case p.col == colTriggerAt:
+			src = newTriggerSource(p.views, p.reverse)
+		default:
+			src = newSortedSource(p.views, p.col, p.reverse)
 		}
-		sort.Stable(byColumn{it: it, col: p.col, reverse: p.reverse})
 	default:
 		return nil, fmt.Errorf("sqlfront: unexpected partition %T", p)
 	}
-	return it, nil
+	return &jobIter{cols: t.cols, deadline: deadline(ctx, t.timeout), src: src}, nil
 }
 
 // ---- jobs indexes ----
@@ -276,32 +264,6 @@ func (t *jobsTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) (
 		}
 	}
 	return sql.PartitionsToPartitionIter(p), nil
-}
-
-// byColumn sorts a jobIter's jobs (and their spokes) by an index column.
-type byColumn struct {
-	it      *jobIter
-	col     int
-	reverse bool
-}
-
-func (b byColumn) Len() int { return len(b.it.jobs) }
-
-func (b byColumn) Swap(i, j int) {
-	b.it.jobs[i], b.it.jobs[j] = b.it.jobs[j], b.it.jobs[i]
-	b.it.spokes[i], b.it.spokes[j] = b.it.spokes[j], b.it.spokes[i]
-}
-
-func (b byColumn) Less(i, j int) bool {
-	if b.reverse {
-		i, j = j, i
-	}
-	ji, jj := b.it.jobs[i], b.it.jobs[j]
-	if b.col == colTriggerAt && !ji.TriggerAt.Equal(jj.TriggerAt) {
-		return ji.TriggerAt.Before(jj.TriggerAt)
-	}
-	// id order matches the column's binary collation
-	return ji.ID < jj.ID
 }
 
 // pointKeys returns the string keys if every range is an exact single-value match.
@@ -386,72 +348,6 @@ func (i *jobsIndex) Expressions() []string { return []string{i.expr()} }
 
 func (i *jobsIndex) ColumnExpressionTypes() []sql.ColumnExpressionType {
 	return []sql.ColumnExpressionType{{Expression: i.expr(), Type: jobsSchema[i.col].Type}}
-}
-
-// ---- jobs rows ----
-
-type jobIter struct {
-	cols     []int
-	deadline time.Time
-
-	jobs        []chronomq.JobView
-	spoke       chronomq.SpokeView   // set when scanning a single spoke
-	spokes      []chronomq.SpokeView // set per job for index lookups
-	perJobSpoke bool
-	i           int
-}
-
-func (it *jobIter) Next(ctx *sql.Context) (sql.Row, error) {
-	if it.i >= len(it.jobs) {
-		return nil, io.EOF
-	}
-	if it.i%checkEvery == 0 {
-		if err := checkQuery(ctx, it.deadline); err != nil {
-			return nil, err
-		}
-	}
-	j, s := it.jobs[it.i], it.spoke
-	if it.perJobSpoke {
-		s = it.spokes[it.i]
-	}
-	it.i++
-
-	if it.cols == nil {
-		row := make(sql.Row, len(jobsSchema))
-		for c := range jobsSchema {
-			row[c] = jobValue(c, j, s)
-		}
-		return row, nil
-	}
-	row := make(sql.Row, len(it.cols))
-	for i, c := range it.cols {
-		row[i] = jobValue(c, j, s)
-	}
-	return row, nil
-}
-
-func (it *jobIter) Close(*sql.Context) error { return nil }
-
-func jobValue(col int, j chronomq.JobView, s chronomq.SpokeView) interface{} {
-	switch col {
-	case colID:
-		return j.ID
-	case colTriggerAt:
-		return j.TriggerAt.UTC()
-	case colBody:
-		return j.Body
-	case colBodySize:
-		return int64(len(j.Body))
-	case colPriority:
-		return j.Pri
-	case colTTRMillis:
-		return j.TTR.Milliseconds()
-	case colSpokeID:
-		return s.ID
-	case colSpokeKind:
-		return string(s.Kind)
-	}
-	return nil
 }
 
 // ---- spokes ----
